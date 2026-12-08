@@ -1,0 +1,5 @@
+aalink>=0.2.3,<0.3
+python-rtmidi>=1.5.8,<2
+python-osc>=1.10.3,<2
+Pillow>=10,<14
+websocket-client>=1.8,<2
