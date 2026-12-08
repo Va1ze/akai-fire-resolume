@@ -92,6 +92,9 @@ RESOLUME_REST_PORT = 8080
 RESOLUME_REST_TIMEOUT_SECONDS = 3.0
 
 
+RESOLUME_TEMPO_POLL_INTERVAL_SECONDS = 2.0
+
+
 RESOLUME_WEBSOCKET_RECONNECT_INITIAL_SECONDS = 0.5
 
 
@@ -172,9 +175,6 @@ ALT_LED_CC = 49
 PATTERN_SONG_LED_CC = 50
 
 
-RESOLUME_DISCONNECT_ALL_ADDRESS = "/composition/disconnectall"
-
-
 RESOLUME_COMPOSITION_BYPASSED_ADDRESS = "/composition/bypassed"
 
 
@@ -204,8 +204,23 @@ TRANSPORT_STATE_BY_NOTE: dict[int, TransportState] = {
     0x35: "stopped",
 }
 
+TRANSPORT_VALUE_BY_NOTE = {
+    0x33: 0,
+    0x34: 1,
+    0x35: 2,
+}
+
+TRANSPORT_STATE_BY_VALUE: dict[int, TransportState] = {
+    0: "playing",
+    1: "paused",
+    2: "stopped",
+}
+
 
 TRANSPORT_SHORTCUT_NOTES = frozenset(TRANSPORT_LED_LEVELS)
+
+
+TEMPO_TRANSPORT_ADDRESS = "/composition/tempocontroller/play"
 
 
 TEMPO_PAUSE_ADDRESS = "/composition/tempocontroller/pause"
