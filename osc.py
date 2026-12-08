@@ -17,6 +17,8 @@ from config import (
     RESOLUME_LAYER_BYPASSED_ADDRESS,
     TEMPO_ADDRESS,
     TEMPO_PAUSE_ADDRESS,
+    TEMPO_TRANSPORT_ADDRESS,
+    TRANSPORT_STATE_BY_VALUE,
     TransportState,
     parse_osc_clip_connection_state,
 )
@@ -122,7 +124,14 @@ class OscMonitor:
         if bpm is not None and self.tempo_callback is not None:
             self.tempo_callback(bpm)
         transport_state: TransportState | None = None
-        if connected is True:
+        if (
+            address == TEMPO_TRANSPORT_ADDRESS
+            and len(arguments) == 1
+            and isinstance(arguments[0], int)
+            and not isinstance(arguments[0], bool)
+        ):
+            transport_state = TRANSPORT_STATE_BY_VALUE.get(arguments[0])
+        elif connected is True:
             transport_state = "playing"
         elif connected is False and not self.state.has_connected_clips:
             transport_state = "stopped"

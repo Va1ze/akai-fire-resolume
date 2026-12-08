@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from typing import TypeAlias
 from urllib.error import HTTPError, URLError
@@ -18,6 +19,7 @@ from config import (
     RESOLUME_REST_HOST,
     RESOLUME_REST_PORT,
     RESOLUME_REST_TIMEOUT_SECONDS,
+    TransportState,
 )
 
 
@@ -44,6 +46,9 @@ class CompositionSnapshot:
     clips: dict[ClipPosition, ClipSnapshot]
     composition_bypassed: bool = False
     bypassed_layers: frozenset[int] = frozenset()
+    tempo_bpm: float | None = None
+    tempo_parameter_id: int | None = None
+    transport_state: TransportState | None = None
 
 
 def _require_object(value: object, location: str) -> dict[str, object]:
@@ -74,11 +79,69 @@ def _parameter_bool(value: object, location: str) -> bool:
     )
 
 
+def _tempo_bpm(value: object, location: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ResolumeApiError(
+            f"Resolume REST API did not return a numeric tempo for {location}"
+        )
+    bpm = float(value)
+    if not math.isfinite(bpm) or not 1 <= bpm <= 1000:
+        raise ResolumeApiError(
+            f"Resolume REST API returned an invalid tempo for {location}"
+        )
+    return bpm
+
+
 def parse_composition_snapshot(payload: object) -> CompositionSnapshot:
     composition = _require_object(payload, "composition")
     composition_bypassed = _parameter_bool(
         composition.get("bypassed"), "composition.bypassed"
     )
+    tempo_bpm: float | None = None
+    tempo_parameter_id: int | None = None
+    transport_state: TransportState | None = None
+    raw_tempo_controller = composition.get("tempocontroller")
+    if raw_tempo_controller is not None:
+        tempo_controller = _require_object(
+            raw_tempo_controller, "composition.tempocontroller"
+        )
+        raw_play_state = tempo_controller.get("play_state")
+        if raw_play_state is not None:
+            play_state = _require_object(
+                raw_play_state, "composition.tempocontroller.play_state"
+            )
+            play_state_value = play_state.get("value")
+            transport_states: dict[str, TransportState] = {
+                "Play": "playing",
+                "Pause": "paused",
+                "Stop": "stopped",
+            }
+            if not isinstance(play_state_value, str) or (
+                play_state_value not in transport_states
+            ):
+                raise ResolumeApiError(
+                    "Resolume REST API returned an invalid tempo controller "
+                    "play state"
+                )
+            transport_state = transport_states[play_state_value]
+        raw_tempo = tempo_controller.get("tempo")
+        if raw_tempo is not None:
+            tempo = _require_object(
+                raw_tempo, "composition.tempocontroller.tempo"
+            )
+            parameter_id = tempo.get("id")
+            if (
+                isinstance(parameter_id, bool)
+                or not isinstance(parameter_id, int)
+                or parameter_id <= 0
+            ):
+                raise ResolumeApiError(
+                    "Resolume REST API returned tempo without a valid id"
+                )
+            tempo_parameter_id = parameter_id
+            tempo_bpm = _tempo_bpm(
+                tempo.get("value"), "composition.tempocontroller.tempo"
+            )
     raw_columns = _require_array(
         composition.get("columns"), "composition.columns"
     )
@@ -197,6 +260,9 @@ def parse_composition_snapshot(payload: object) -> CompositionSnapshot:
         clips=clips,
         composition_bypassed=composition_bypassed,
         bypassed_layers=frozenset(bypassed_layers),
+        tempo_bpm=tempo_bpm,
+        tempo_parameter_id=tempo_parameter_id,
+        transport_state=transport_state,
     )
 
 
@@ -254,6 +320,25 @@ class ResolumeRestClient:
                 "Resolume REST API returned invalid composition JSON"
             ) from error
         return parse_composition_snapshot(payload)
+
+    def get_tempo_bpm(self, parameter_id: int) -> float:
+        if (
+            isinstance(parameter_id, bool)
+            or not isinstance(parameter_id, int)
+            or parameter_id <= 0
+        ):
+            raise ValueError(f"Invalid Resolume tempo parameter ID: {parameter_id}")
+        path = f"/parameter/by-id/{parameter_id}"
+        body = self._get_bytes(path, "application/json", 8 * 1024)
+        try:
+            parameter = _require_object(
+                json.loads(body), f"parameter {parameter_id}"
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ResolumeApiError(
+                f"Resolume REST API returned invalid JSON for {path}"
+            ) from error
+        return _tempo_bpm(parameter.get("value"), path)
 
     def get_clip_dominant_color(
         self, layer: int, column: int

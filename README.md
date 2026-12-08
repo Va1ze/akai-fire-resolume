@@ -17,6 +17,8 @@ controller and press **Ctrl+C** there to stop it.
 You do not need Python to run a released executable. You still need Windows,
 the Akai Fire MIDI device, Resolume Arena, and the MIDI/OSC setup below.
 
+See [CHANGELOG.md](CHANGELOG.md) for release history and upcoming changes.
+
 ## Features
 
 - Launch Resolume clips and columns from the Fire's 4 x 12 main pad grid.
@@ -24,13 +26,15 @@ the Akai Fire MIDI device, Resolume Arena, and the MIDI/OSC setup below.
 - Show empty slots in dim gray, occupied clips in a color sampled from their
   preview, and active clips with a smooth pulse.
 - Receive live composition structure over WebSocket and clip/bypass state over
-  OSC; REST is used for preview images.
+  OSC; use REST for clip previews and low-frequency BPM updates.
 - Toggle composition and visible-layer bypass using the track-control buttons.
 - Route the four rotary encoders to MIDI CC 1-4, Shift + encoders to CC 5-8,
   and Alt + encoders to CC 9-12. Encoder touch messages pass through unchanged.
 - Map the Step, Note, Drum, and Perform buttons to three modifier banks of MIDI
   notes. Shift and Alt select the additional banks.
-- Synchronize Play, Pause, Stop, and beat indication with Ableton Link.
+- Control Play, Pause, and Stop directly via Resolume OSC.
+- Pulse the Pattern/Song LED at Resolume's current BPM while playing,
+  with a stronger pulse every fourth beat.
 
 The four pads at the right edge are RGB shortcut pads. Their colors and
 brightness follow MIDI feedback from Resolume. The top row of the main grid
@@ -61,10 +65,9 @@ In Resolume, set MIDI Input to `AkaiFire_to_Resolume` and MIDI Output to
 Enable OSC Output and use the **Output All OSC Messages** preset, targeting
 `127.0.0.1:7001`. Enable OSC Input on `127.0.0.1:7000` (or use the command-line
 options below). Enable the Resolume Webserver for the composition WebSocket and
-clip preview thumbnails; its default address is `127.0.0.1:8080`.
-
-To synchronize transport and the Pattern/Song beat indicator, enable Ableton
-Link in Resolume and turn Link on.
+clip preview thumbnails; its default address is `127.0.0.1:8080`. The Pattern/
+Song LED reads the tempo parameter through REST every two seconds and pulses
+locally; it does not synchronize beat phase with other apps.
 
 ### 3. Run the application
 
@@ -104,7 +107,8 @@ Keep the terminal or executable window open while the bridge is running. Press
 | Shift + rotary encoders | Send CC 5-8 |
 | Alt + rotary encoders | Send CC 9-12 |
 | Step / Note / Drum / Perform | Send one of three assignable MIDI-note banks |
-| Play / Stop / Rec | Link transport; Rec also disconnects active clips over OSC |
+| Play / Stop / Rec | Resolume OSC transport: Play, Pause, and Stop |
+| Pattern/Song LED | Local tempo pulse; brighter every fourth beat |
 
 When both Shift and Alt are held, the action buttons and encoder controls are
 suppressed.

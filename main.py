@@ -128,6 +128,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     monitor = OscMonitor(
         verbose=args.osc_verbose,
+        tempo_callback=(
+            bridge.set_tempo if bridge is not None else None
+        ),
         transport_callback=(
             bridge.set_transport_state if bridge is not None else None
         ),

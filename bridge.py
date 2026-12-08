@@ -1,6 +1,5 @@
-"""Coordinate MIDI, OSC, Ableton Link, and Resolume grid feedback."""
+"""Coordinate MIDI, OSC, and Resolume grid feedback."""
 
-import asyncio
 import logging
 import threading
 import time
@@ -9,7 +8,6 @@ from collections.abc import Sequence
 from typing import Any, Protocol
 
 import rtmidi
-from aalink import Link
 from pythonosc import udp_client
 
 from config import (
@@ -29,13 +27,13 @@ from config import (
     NAVIGATION_BUTTON_LED_CCS,
     PATTERN_SONG_LED_CC,
     PATTERN_SONG_NOTE,
-    RESOLUME_DISCONNECT_ALL_ADDRESS,
     RESOLUME_REST_HOST,
     RESOLUME_REST_PORT,
     SHIFT_LED_CC,
     SHIFT_NOTE,
     RESOLUME_COMPOSITION_BYPASSED_ADDRESS,
     RESOLUME_LAYER_BYPASSED_ADDRESS_TEMPLATE,
+    RESOLUME_TEMPO_POLL_INTERVAL_SECONDS,
     TRACK_ACTIVITY_LED_CCS,
     TRACK_ACTIVITY_LED_OFF_VALUE,
     TRACK_BYPASSED_LED_VALUE,
@@ -47,6 +45,8 @@ from config import (
     TRANSPORT_LED_LEVELS,
     TRANSPORT_SHORTCUT_NOTES,
     TRANSPORT_STATE_BY_NOTE,
+    TRANSPORT_VALUE_BY_NOTE,
+    TEMPO_TRANSPORT_ADDRESS,
     TransportState,
 )
 from grid import (
@@ -84,10 +84,14 @@ class MidiBridge:
         resolume_rest_host: str = RESOLUME_REST_HOST,
         resolume_rest_port: int = RESOLUME_REST_PORT,
     ) -> None:
-        if GRID_RENDER_INTERVAL_SECONDS <= 0 or GRID_THUMBNAIL_WORKERS <= 0:
+        if (
+            GRID_RENDER_INTERVAL_SECONDS <= 0
+            or GRID_THUMBNAIL_WORKERS <= 0
+            or RESOLUME_TEMPO_POLL_INTERVAL_SECONDS <= 0
+        ):
             raise ValueError(
-                "The grid refresh interval and thumbnail worker count "
-                "must be greater than 0"
+                "The grid refresh interval, thumbnail worker count, and "
+                "tempo polling interval must be greater than 0"
             )
 
         midi_in_type = getattr(rtmidi, "MidiIn")
@@ -107,14 +111,17 @@ class MidiBridge:
         self._state_lock = threading.RLock()
         self._fire_output_lock = threading.Lock()
         self._last_track_control_led_values: dict[int, int] = {}
-        self._link_stopping = threading.Event()
-        self._link_state_lock = threading.Lock()
-        self._link_loop: asyncio.AbstractEventLoop | None = None
-        self._link_stop_event: asyncio.Event | None = None
-        self._link: Any = None
-        self._link_thread: threading.Thread | None = None
         self._transport_state_lock = threading.Lock()
         self._transport_state: TransportState | None = None
+        self._tempo_lock = threading.Lock()
+        self._tempo_bpm: float | None = None
+        self._tempo_parameter_id: int | None = None
+        self._tempo_indicator_stop = threading.Event()
+        self._tempo_indicator_thread: threading.Thread | None = None
+        self._tempo_poll_stop = threading.Event()
+        self._tempo_poll_thread: threading.Thread | None = None
+        self._tempo_poll_error: str | None = None
+        self._tempo_parameter_warning_logged = False
         self._osc_client: _OscSender = udp_client.SimpleUDPClient(
             resolume_osc_host, resolume_osc_port
         )
@@ -366,6 +373,22 @@ class MidiBridge:
     def _handle_composition_snapshot(
         self, snapshot: CompositionSnapshot
     ) -> None:
+        if snapshot.tempo_bpm is not None:
+            self.set_tempo(snapshot.tempo_bpm)
+        if snapshot.transport_state is not None:
+            self.set_transport_state(snapshot.transport_state)
+        with self._tempo_lock:
+            self._tempo_parameter_id = snapshot.tempo_parameter_id
+        if snapshot.tempo_parameter_id is None:
+            if not self._tempo_parameter_warning_logged:
+                logging.warning(
+                    "Resolume composition did not include a tempo parameter ID; "
+                    "REST tempo polling is unavailable"
+                )
+                self._tempo_parameter_warning_logged = True
+        else:
+            self._tempo_parameter_warning_logged = False
+
         self.main_grid.update_snapshot(snapshot)
         if not self._grid_snapshot_loaded:
             logging.info(
@@ -378,6 +401,27 @@ class MidiBridge:
             )
             self._grid_snapshot_loaded = True
         self._update_visible_clip_colors()
+
+    def _run_tempo_rest_poll(self) -> None:
+        while not self._tempo_poll_stop.wait(
+            RESOLUME_TEMPO_POLL_INTERVAL_SECONDS
+        ):
+            with self._tempo_lock:
+                parameter_id = self._tempo_parameter_id
+            if parameter_id is None:
+                continue
+            try:
+                bpm = self._rest_api.get_tempo_bpm(parameter_id)
+            except ResolumeApiError as error:
+                message = str(error)
+                if message != self._tempo_poll_error:
+                    logging.warning("Resolume REST tempo: %s", error)
+                self._tempo_poll_error = message
+            else:
+                self.set_tempo(bpm)
+                if self._tempo_poll_error is not None:
+                    logging.info("Resolume REST tempo polling recovered")
+                    self._tempo_poll_error = None
 
     def _run_grid_websocket(self) -> None:
         self._websocket_client.run(
@@ -419,12 +463,11 @@ class MidiBridge:
             self._transport_state = state
         self._refresh_transport_leds()
 
-        with self._link_state_lock:
-            link = self._link
-            if link is not None:
-                link.playing = state == "playing"
-                if state == "stopped":
-                    link.force_beat(0)
+    def set_tempo(self, bpm: float) -> None:
+        if not 1 <= bpm <= 1000:
+            raise ValueError(f"Tempo must be between 1 and 1000 BPM: {bpm!r}")
+        with self._tempo_lock:
+            self._tempo_bpm = bpm
 
     def _is_transport_playing(self) -> bool:
         with self._transport_state_lock:
@@ -471,139 +514,97 @@ class MidiBridge:
             self._refresh_action_key_leds()
         return True
 
-    async def _run_link_indicator_async(self) -> None:
-        loop = asyncio.get_running_loop()
-        stop_event = asyncio.Event()
-        with self._link_state_lock:
-            self._link_loop = loop
-            self._link_stop_event = stop_event
-            if self._link_stopping.is_set():
-                stop_event.set()
+    def _run_tempo_indicator(self) -> None:
+        beat_count = 0
+        next_beat_at: float | None = None
+        pulse_ends_at: float | None = None
+        last_bpm: float | None = None
+        led_on = False
 
-        link: Any = None
         try:
-            link = Link(120)
-            link.enabled = True
-            link.start_stop_sync_enabled = True
-            with self._link_state_lock:
-                self._link = link
-            connected: bool | None = None
-            led_on = False
-
-            while not stop_event.is_set():
-                peer_count = link.num_peers
-                if peer_count == 0:
-                    if connected is not False:
-                        logging.info(
-                            "Pattern/Song LED: waiting for an Ableton Link peer"
-                        )
-                    connected = False
-                    try:
-                        await asyncio.wait_for(
-                            stop_event.wait(), timeout=0.25
-                        )
-                    except asyncio.TimeoutError:
-                        pass
-                    continue
-
-                if connected is not True:
-                    logging.info(
-                        "Ableton Link connected: %s peers, %.2f BPM",
-                        peer_count,
-                        link.tempo,
-                    )
-                    connected = True
-
+            while not self._tempo_indicator_stop.is_set():
+                now = time.monotonic()
                 if not self._is_transport_playing():
                     if led_on:
                         self._send_fire_output(
                             [0xB0, PATTERN_SONG_LED_CC, 0]
                         )
                         led_on = False
-                    try:
-                        await asyncio.wait_for(
-                            stop_event.wait(), timeout=0.05
-                        )
-                    except asyncio.TimeoutError:
-                        pass
+                    beat_count = 0
+                    next_beat_at = None
+                    pulse_ends_at = None
+                    last_bpm = None
+                    self._tempo_indicator_stop.wait(0.02)
                     continue
 
-                beat_task = asyncio.ensure_future(link.sync(1))
-                while (
-                    not stop_event.is_set()
-                    and self._is_transport_playing()
-                    and not beat_task.done()
-                ):
-                    await asyncio.wait((beat_task,), timeout=0.05)
+                with self._tempo_lock:
+                    bpm = self._tempo_bpm
+                if bpm is None:
+                    beat_count = 0
+                    next_beat_at = None
+                    pulse_ends_at = None
+                    last_bpm = None
+                    self._tempo_indicator_stop.wait(0.02)
+                    continue
 
-                if stop_event.is_set() or not self._is_transport_playing():
-                    if not beat_task.done():
-                        beat_task.cancel()
-                    await asyncio.gather(
-                        beat_task, return_exceptions=True
-                    )
+                beat_period = 60.0 / bpm
+                if next_beat_at is None or bpm != last_bpm:
+                    next_beat_at = now
+                    beat_count = 0
+                    last_bpm = bpm
+
+                if now >= next_beat_at:
                     if led_on:
                         self._send_fire_output(
                             [0xB0, PATTERN_SONG_LED_CC, 0]
                         )
-                        led_on = False
-                    if stop_event.is_set():
-                        break
-                    continue
-
-                beat = await beat_task
-                if stop_event.is_set():
-                    break
-
-                pulse_duration = min(0.12, 15.0 / link.tempo)
-                pulse_value = 3 if int(round(beat)) % 4 == 0 else 1
-                self._send_fire_output(
-                    [0xB0, PATTERN_SONG_LED_CC, pulse_value]
-                )
-                led_on = True
-                try:
-                    await asyncio.wait_for(
-                        stop_event.wait(), timeout=pulse_duration
+                    pulse_value = 3 if beat_count % 4 == 0 else 1
+                    self._send_fire_output(
+                        [0xB0, PATTERN_SONG_LED_CC, pulse_value]
                     )
-                except asyncio.TimeoutError:
-                    pass
-                self._send_fire_output(
-                    [0xB0, PATTERN_SONG_LED_CC, 0]
+                    led_on = True
+                    pulse_ends_at = now + min(0.12, 15.0 / bpm)
+                    beat_count += 1
+                    next_beat_at += beat_period
+                    if next_beat_at <= now:
+                        next_beat_at = now + beat_period
+                elif (
+                    led_on
+                    and pulse_ends_at is not None
+                    and now >= pulse_ends_at
+                ):
+                    self._send_fire_output(
+                        [0xB0, PATTERN_SONG_LED_CC, 0]
+                    )
+                    led_on = False
+                    pulse_ends_at = None
+
+                wait_until = next_beat_at
+                if led_on and pulse_ends_at is not None:
+                    wait_until = min(wait_until, pulse_ends_at)
+                self._tempo_indicator_stop.wait(
+                    max(0.001, min(wait_until - time.monotonic(), 0.02))
                 )
-                led_on = False
         finally:
-            self._send_fire_output([0xB0, PATTERN_SONG_LED_CC, 0])
-            with self._link_state_lock:
-                if link is not None:
-                    link.enabled = False
-                self._link = None
-                self._link_loop = None
-                self._link_stop_event = None
+            if led_on:
+                self._send_fire_output([0xB0, PATTERN_SONG_LED_CC, 0])
 
-    def _run_link_indicator(self) -> None:
-        asyncio.run(self._run_link_indicator_async())
+    def _handle_transport_button(self, note: int, pressed: bool) -> None:
+        if not pressed:
+            return
 
-    def _handle_link_transport(self, note: int, pressed: bool) -> bool:
-        if pressed:
-            self.set_transport_state(TRANSPORT_STATE_BY_NOTE[note])
-            if note == 0x35:
-                self._osc_client.send_message(
-                    RESOLUME_DISCONNECT_ALL_ADDRESS, 1
-                )
-
-        with self._link_state_lock:
-            link = self._link
-            connected = link is not None and link.num_peers > 0
-        if connected and pressed:
-            logging.info(
-                "Ableton Link: %s",
-                {
-                    0x33: "Play",
-                    0x34: "Pause",
-                    0x35: "Stop and beat reset",
-                }[note],
-            )
-        return connected
+        self.set_transport_state(TRANSPORT_STATE_BY_NOTE[note])
+        self._osc_client.send_message(
+            TEMPO_TRANSPORT_ADDRESS, TRANSPORT_VALUE_BY_NOTE[note]
+        )
+        logging.info(
+            "Resolume OSC transport: %s",
+            {
+                0x33: "Play",
+                0x34: "Pause",
+                0x35: "Stop",
+            }[note],
+        )
 
     def _set_callback(self, midi_input: Any, destination: Any) -> None:
         midi_input.set_callback(self._forward_to(destination))
@@ -645,9 +646,7 @@ class MidiBridge:
                 pressed = (
                     message[0] & 0xF0 == 0x90 and message[2] > 0
                 )
-                handled = self._handle_link_transport(note, pressed)
-                if not handled and note != 0x35:
-                    self.virtual_output.send_message(message)
+                self._handle_transport_button(note, pressed)
                 return
 
             grid = getattr(self, "main_grid", None)
@@ -715,12 +714,18 @@ class MidiBridge:
             self._start_grid_threads()
             self._refresh_main_grid_leds()
             self._refresh_track_control_leds()
-            self._link_thread = threading.Thread(
-                target=self._run_link_indicator,
-                name="pattern-song-link-led",
+            self._tempo_indicator_thread = threading.Thread(
+                target=self._run_tempo_indicator,
+                name="pattern-song-tempo-led",
                 daemon=True,
             )
-            self._link_thread.start()
+            self._tempo_indicator_thread.start()
+            self._tempo_poll_thread = threading.Thread(
+                target=self._run_tempo_rest_poll,
+                name="resolume-rest-tempo",
+                daemon=True,
+            )
+            self._tempo_poll_thread.start()
         except Exception:
             self.close()
             raise
@@ -745,17 +750,16 @@ class MidiBridge:
         self._grid_websocket_thread = None
         self._grid_render_thread = None
         self._grid_leds_enabled = False
+        self._tempo_poll_stop.set()
+        if self._tempo_poll_thread is not None:
+            self._tempo_poll_thread.join()
+            self._tempo_poll_thread = None
         self._thumbnail_executor.shutdown(wait=True, cancel_futures=True)
 
-        self._link_stopping.set()
-        with self._link_state_lock:
-            if self._link_loop is not None and self._link_stop_event is not None:
-                self._link_loop.call_soon_threadsafe(
-                    self._link_stop_event.set
-                )
-        if self._link_thread is not None:
-            self._link_thread.join()
-            self._link_thread = None
+        self._tempo_indicator_stop.set()
+        if self._tempo_indicator_thread is not None:
+            self._tempo_indicator_thread.join()
+            self._tempo_indicator_thread = None
         for midi_input in self._callback_inputs:
             midi_input.cancel_callback()
         for port in reversed(self._opened_ports):

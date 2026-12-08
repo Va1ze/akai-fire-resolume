@@ -1,4 +1,3 @@
-import asyncio
 import json
 import unittest
 import threading
@@ -34,6 +33,7 @@ from resolume_api import (
     ClipSnapshot,
     CompositionSnapshot,
     ResolumeApiError,
+    ResolumeRestClient,
     parse_composition_snapshot,
 )
 from resolume_websocket import (
@@ -133,6 +133,32 @@ class ResolumeApiTests(unittest.TestCase):
         self.assertEqual(
             snapshot.clips[(1, 2)],
             ClipSnapshot(12, True, True, "1-2"),
+        )
+
+    def test_extracts_tempo_value_and_parameter_id_from_composition(self) -> None:
+        composition = self._composition()
+        composition["tempocontroller"] = {
+            "tempo": {"id": 123456, "value": 128.5},
+            "play_state": {"value": "Play"},
+        }
+
+        snapshot = parse_composition_snapshot(composition)
+
+        self.assertEqual(snapshot.tempo_bpm, 128.5)
+        self.assertEqual(snapshot.tempo_parameter_id, 123456)
+        self.assertEqual(snapshot.transport_state, "playing")
+
+    def test_reads_tempo_from_parameter_endpoint(self) -> None:
+        client = ResolumeRestClient()
+        with patch.object(
+            client,
+            "_get_bytes",
+            return_value=b'{"id":123456,"value":128.5}',
+        ) as get_bytes:
+            self.assertEqual(client.get_tempo_bpm(123456), 128.5)
+
+        get_bytes.assert_called_once_with(
+            "/parameter/by-id/123456", "application/json", 8 * 1024
         )
 
     def test_caps_api_dimensions_and_protects_zero_sizes(self) -> None:
@@ -696,6 +722,22 @@ class CompositionStateTests(unittest.TestCase):
             ["playing", "paused", "playing", "stopped"],
         )
 
+    def test_osc_monitor_tracks_transport_enum(self) -> None:
+        callback = Mock()
+        monitor = OscMonitor(transport_callback=callback)
+
+        for value in (0, 1, 2):
+            monitor.handle_message(
+                ("127.0.0.1", 5000),
+                "/composition/tempocontroller/play",
+                value,
+            )
+
+        self.assertEqual(
+            [call.args[0] for call in callback.call_args_list],
+            ["playing", "paused", "stopped"],
+        )
+
     def test_osc_monitor_filters_playhead_and_effect_parameter_noise(self) -> None:
         self.assertFalse(
             is_relevant_osc_address(
@@ -735,6 +777,35 @@ class CompositionStateTests(unittest.TestCase):
 
 
 class MidiForwardingTests(unittest.TestCase):
+    def test_composition_snapshot_seeds_bpm_and_parameter_id(self) -> None:
+        bridge = object.__new__(MidiBridge)
+        bridge._tempo_lock = threading.Lock()
+        bridge._tempo_bpm = None
+        bridge._tempo_parameter_id = None
+        bridge._tempo_parameter_warning_logged = False
+        bridge._transport_state_lock = threading.Lock()
+        bridge._transport_state = None
+        bridge._refresh_transport_leds = Mock()
+        bridge.main_grid = Mock()
+        bridge._grid_snapshot_loaded = True
+        bridge._update_visible_clip_colors = Mock()
+
+        bridge._handle_composition_snapshot(
+            CompositionSnapshot(
+                columns=1,
+                layers=1,
+                active_columns=frozenset(),
+                clips={},
+                tempo_bpm=128.0,
+                tempo_parameter_id=123456,
+                transport_state="playing",
+            )
+        )
+
+        self.assertEqual(bridge._tempo_bpm, 128.0)
+        self.assertEqual(bridge._tempo_parameter_id, 123456)
+        self.assertEqual(bridge._transport_state, "playing")
+
     def test_forwards_midi_message_without_modifying_bytes(self) -> None:
         class Destination:
             message: list[int] | None = None
@@ -793,7 +864,7 @@ class MidiForwardingTests(unittest.TestCase):
             [0xB0, 35, 2],
         )
 
-    def test_local_navigation_is_consumed_and_transport_notes_forwarded(
+    def test_local_navigation_is_consumed_and_transport_notes_use_osc(
         self,
     ) -> None:
         class FakeInput:
@@ -832,10 +903,8 @@ class MidiForwardingTests(unittest.TestCase):
         bridge.action_router = ModifierActionRouter()
         bridge._state_lock = threading.RLock()
         bridge._fire_output_lock = threading.Lock()
-        bridge._link_state_lock = threading.Lock()
         bridge._transport_state_lock = threading.Lock()
         bridge._transport_state = None
-        bridge._link = None
         bridge._callback_inputs = []
         bridge._set_local_navigation_callback()
 
@@ -861,15 +930,15 @@ class MidiForwardingTests(unittest.TestCase):
         )
         self.assertEqual(
             bridge.virtual_output.messages,
-            [
-                [0x90, 0x19, 127],
-                [0x90, 0x33, 127],
-                [0x90, 0x34, 127],
-            ],
+            [[0x90, 0x19, 127]],
         )
         self.assertEqual(
             osc_client.messages,
-            [("/composition/disconnectall", 1)],
+            [
+                ("/composition/tempocontroller/play", 0),
+                ("/composition/tempocontroller/play", 1),
+                ("/composition/tempocontroller/play", 2),
+            ],
         )
 
     def test_non_navigation_messages_are_not_consumed(self) -> None:
@@ -917,10 +986,8 @@ class MidiForwardingTests(unittest.TestCase):
         bridge.action_router = ModifierActionRouter()
         bridge._state_lock = threading.RLock()
         bridge._fire_output_lock = threading.Lock()
-        bridge._link_state_lock = threading.Lock()
         bridge._transport_state_lock = threading.Lock()
         bridge._transport_state = None
-        bridge._link = None
         bridge._callback_inputs = []
         bridge._set_local_navigation_callback()
 
@@ -985,10 +1052,8 @@ class MidiForwardingTests(unittest.TestCase):
         bridge.action_router = ModifierActionRouter()
         bridge._state_lock = threading.RLock()
         bridge._fire_output_lock = threading.Lock()
-        bridge._link_state_lock = threading.Lock()
         bridge._transport_state_lock = threading.Lock()
         bridge._transport_state = None
-        bridge._link = None
         bridge._callback_inputs = []
         bridge._set_local_navigation_callback()
 
@@ -1180,7 +1245,7 @@ class MidiForwardingTests(unittest.TestCase):
             (False, None),
         )
 
-    def test_transport_buttons_control_link_play_pause_and_stop(self) -> None:
+    def test_transport_buttons_send_resolume_osc_enum(self) -> None:
         class FakeInput:
             callback: Callable[[tuple[list[int], float], object], None] | None = None
 
@@ -1199,25 +1264,6 @@ class MidiForwardingTests(unittest.TestCase):
             def send_message(self, message: list[int]) -> None:
                 self.messages.append(message)
 
-        class FakeLink:
-            num_peers = 1
-
-            def __init__(self) -> None:
-                self.actions: list[tuple[str, int | bool]] = []
-                self._playing = False
-
-            @property
-            def playing(self) -> bool:
-                return self._playing
-
-            @playing.setter
-            def playing(self, value: bool) -> None:
-                self._playing = value
-                self.actions.append(("playing", value))
-
-            def force_beat(self, beat: int) -> None:
-                self.actions.append(("reset", beat))
-
         class FakeOscClient:
             def __init__(self) -> None:
                 self.messages: list[tuple[str, int]] = []
@@ -1235,10 +1281,8 @@ class MidiForwardingTests(unittest.TestCase):
         bridge.action_router = ModifierActionRouter()
         bridge._state_lock = threading.RLock()
         bridge._callback_inputs = []
-        bridge._link_state_lock = threading.Lock()
         bridge._transport_state_lock = threading.Lock()
         bridge._transport_state = None
-        bridge._link = FakeLink()
         bridge._set_local_navigation_callback()
 
         bridge.fire_input.emit([0x90, 0x33, 127])
@@ -1247,26 +1291,21 @@ class MidiForwardingTests(unittest.TestCase):
         bridge.fire_input.emit([0x90, 0x35, 127])
         bridge.fire_input.emit([0x80, 0x35, 0])
 
-        self.assertEqual(bridge._link.playing, False)
-        self.assertEqual(
-            bridge._link.actions,
-            [
-                ("playing", True),
-                ("playing", False),
-                ("playing", False),
-                ("reset", 0),
-            ],
-        )
+        self.assertEqual(bridge._transport_state, "stopped")
         self.assertEqual(
             bridge.virtual_output.messages,
             [],
         )
         self.assertEqual(
             osc_client.messages,
-            [("/composition/disconnectall", 1)],
+            [
+                ("/composition/tempocontroller/play", 0),
+                ("/composition/tempocontroller/play", 1),
+                ("/composition/tempocontroller/play", 2),
+            ],
         )
 
-    def test_osc_clip_and_pause_states_drive_link_and_transport_leds(self) -> None:
+    def test_osc_transport_states_drive_transport_leds(self) -> None:
         class FakeOutput:
             def __init__(self) -> None:
                 self.messages: list[list[int]] = []
@@ -1274,31 +1313,18 @@ class MidiForwardingTests(unittest.TestCase):
             def send_message(self, message: list[int]) -> None:
                 self.messages.append(message)
 
-        class FakeLink:
-            num_peers = 1
-
-            def __init__(self) -> None:
-                self.playing = False
-                self.beat_resets: list[int] = []
-
-            def force_beat(self, beat: int) -> None:
-                self.beat_resets.append(beat)
-
         bridge = object.__new__(MidiBridge)
-        bridge._link_state_lock = threading.Lock()
         bridge._transport_state_lock = threading.Lock()
         bridge._transport_state = None
         bridge._fire_output_lock = threading.Lock()
         bridge.fire_output = FakeOutput()
-        bridge._link = FakeLink()
         monitor = OscMonitor(transport_callback=bridge.set_transport_state)
 
         monitor.handle_message(
             ("127.0.0.1", 5000),
-            "/composition/layers/1/clips/2/connected",
-            3,
+            "/composition/tempocontroller/play",
+            0,
         )
-        self.assertTrue(bridge._link.playing)
         self.assertEqual(
             bridge.fire_output.messages[-3:],
             [[0xB0, 51, 3], [0xB0, 52, 1], [0xB0, 53, 1]],
@@ -1306,13 +1332,22 @@ class MidiForwardingTests(unittest.TestCase):
 
         monitor.handle_message(
             ("127.0.0.1", 5000),
-            "/composition/tempocontroller/pause",
+            "/composition/tempocontroller/play",
             1,
         )
-        self.assertFalse(bridge._link.playing)
         self.assertEqual(
             bridge.fire_output.messages[-3:],
             [[0xB0, 51, 1], [0xB0, 52, 3], [0xB0, 53, 1]],
+        )
+
+        monitor.handle_message(
+            ("127.0.0.1", 5000),
+            "/composition/tempocontroller/play",
+            2,
+        )
+        self.assertEqual(
+            bridge.fire_output.messages[-3:],
+            [[0xB0, 51, 1], [0xB0, 52, 1], [0xB0, 53, 3]],
         )
 
     def test_action_key_led_feedback_matches_modifier_mode(self) -> None:
@@ -1367,8 +1402,6 @@ class MidiForwardingTests(unittest.TestCase):
         bridge._transport_state = None
         bridge._fire_output_lock = threading.Lock()
         bridge.fire_output = FakeOutput()
-        bridge._link_state_lock = threading.Lock()
-        bridge._link = None
 
         bridge.set_transport_state("playing")
         self.assertEqual(
@@ -1397,7 +1430,7 @@ class MidiForwardingTests(unittest.TestCase):
         self.assertEqual(bridge._transport_state, "stopped")
         self.assertEqual(bridge.fire_output.messages, [])
 
-    def test_link_indicator_uses_strong_pulse_every_four_beats(self) -> None:
+    def test_tempo_indicator_uses_strong_pulse_every_four_beats(self) -> None:
         class FakeOutput:
             def __init__(self) -> None:
                 self.messages: list[list[int]] = []
@@ -1415,61 +1448,26 @@ class MidiForwardingTests(unittest.TestCase):
                         timeout=1,
                     )
 
-        link_created = threading.Event()
-        links = []
-
-        class FakeLink:
-            def __init__(self, bpm: float) -> None:
-                self.num_peers = 0
-                self.tempo = bpm * 5
-                self.enabled = False
-                self.playing = True
-                self.sync_calls = 0
-                links.append(self)
-                link_created.set()
-
-            async def sync(self, beat: int) -> float:
-                if beat != 1:
-                    raise AssertionError(
-                        "expected synchronization on each beat"
-                    )
-                self.sync_calls += 1
-                if self.sync_calls <= 5:
-                    return float(self.sync_calls - 1)
-                await asyncio.Future()
-                return 2.0
-
         bridge = object.__new__(MidiBridge)
-        bridge._link_stopping = threading.Event()
-        bridge._link_state_lock = threading.Lock()
         bridge._transport_state_lock = threading.Lock()
         bridge._transport_state = "playing"
-        bridge._link_loop = None
-        bridge._link_stop_event = None
-        bridge._link_thread = None
+        bridge._tempo_lock = threading.Lock()
+        bridge._tempo_bpm = None
+        bridge._tempo_indicator_stop = threading.Event()
         bridge._fire_output_lock = threading.Lock()
         bridge.fire_output = FakeOutput()
-        bridge._grid_stop = threading.Event()
-        bridge._grid_websocket_thread = None
-        bridge._grid_render_thread = None
-        bridge._websocket_client = Mock()
-        bridge._grid_leds_enabled = False
-        bridge._thumbnail_executor = Mock()
-        bridge._callback_inputs = []
-        bridge._opened_ports = []
-        thread = threading.Thread(target=bridge._run_link_indicator)
-        bridge._link_thread = thread
-
-        with patch("bridge.Link", FakeLink):
-            thread.start()
-            self.assertTrue(link_created.wait(timeout=1))
+        thread = threading.Thread(target=bridge._run_tempo_indicator)
+        thread.start()
+        try:
+            threading.Event().wait(0.08)
             self.assertEqual(bridge.fire_output.messages, [])
-            links[0].num_peers = 1
+            bridge.set_tempo(600.0)
             self.assertTrue(bridge.fire_output.wait_for_count(10))
-            bridge.close()
+        finally:
+            bridge._tempo_indicator_stop.set()
+            thread.join(timeout=1)
 
         self.assertFalse(thread.is_alive())
-        self.assertFalse(links[0].enabled)
         self.assertEqual(
             bridge.fire_output.messages[:10],
             [
@@ -1486,61 +1484,27 @@ class MidiForwardingTests(unittest.TestCase):
             ],
         )
 
-    def test_link_indicator_stays_off_while_link_is_paused(self) -> None:
+    def test_tempo_indicator_stays_off_while_transport_is_paused(self) -> None:
         class FakeOutput:
             def __init__(self) -> None:
                 self.messages: list[list[int]] = []
-                self.condition = threading.Condition()
 
             def send_message(self, message: list[int]) -> None:
-                with self.condition:
-                    self.messages.append(message)
-                    self.condition.notify_all()
-
-        link_created = threading.Event()
-        links = []
-
-        class FakeLink:
-            def __init__(self, bpm: float) -> None:
-                self.num_peers = 1
-                self.tempo = bpm
-                self.enabled = False
-                self.playing = False
-                links.append(self)
-                link_created.set()
-
-            async def sync(self, beat: int) -> float:
-                raise AssertionError(
-                    f"sync({beat}) must not run while Link is paused"
-                )
+                self.messages.append(message)
 
         bridge = object.__new__(MidiBridge)
-        bridge._link_stopping = threading.Event()
-        bridge._link_state_lock = threading.Lock()
         bridge._transport_state_lock = threading.Lock()
         bridge._transport_state = "paused"
-        bridge._link_loop = None
-        bridge._link_stop_event = None
-        bridge._link_thread = None
+        bridge._tempo_lock = threading.Lock()
+        bridge._tempo_bpm = 120.0
+        bridge._tempo_indicator_stop = threading.Event()
         bridge._fire_output_lock = threading.Lock()
         bridge.fire_output = FakeOutput()
-        bridge._grid_stop = threading.Event()
-        bridge._grid_websocket_thread = None
-        bridge._grid_render_thread = None
-        bridge._websocket_client = Mock()
-        bridge._grid_leds_enabled = False
-        bridge._thumbnail_executor = Mock()
-        bridge._callback_inputs = []
-        bridge._opened_ports = []
-        thread = threading.Thread(target=bridge._run_link_indicator)
-        bridge._link_thread = thread
-
-        with patch("bridge.Link", FakeLink):
-            thread.start()
-            self.assertTrue(link_created.wait(timeout=1))
-            threading.Event().wait(0.1)
-            self.assertEqual(bridge.fire_output.messages, [])
-            bridge.close()
+        thread = threading.Thread(target=bridge._run_tempo_indicator)
+        thread.start()
+        threading.Event().wait(0.1)
+        bridge._tempo_indicator_stop.set()
+        thread.join(timeout=1)
 
         self.assertFalse(thread.is_alive())
-        self.assertFalse(links[0].enabled)
+        self.assertEqual(bridge.fire_output.messages, [])
