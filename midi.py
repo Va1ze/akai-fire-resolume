@@ -14,6 +14,7 @@ from config import (
     ACTION_PAD_MIN_BRIGHTNESS,
     ACTION_PAD_NOTES,
     ALT_NOTE,
+    BROWSER_BUTTON_NOTE,
     BUTTON_LED_IDLE_VALUE,
     BUTTON_LED_PRESSED_VALUE,
     BUTTON_LED_TEST_CONTROLLERS,
@@ -73,6 +74,8 @@ def make_navigation_button_feedback(
     command = status & 0xF0
     controller = NAVIGATION_BUTTON_LED_CCS.get(note)
     if controller is None or command not in (0x80, 0x90):
+        return None
+    if note == BROWSER_BUTTON_NOTE:
         return None
 
     pressed = command == 0x90 and velocity > 0

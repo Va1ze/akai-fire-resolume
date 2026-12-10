@@ -101,6 +101,7 @@ Keep the terminal or executable window open while the bridge is running. Press
 | Other three main-grid rows | Launch clips on the visible layers |
 | Pattern Up / Down | Scroll the visible layer window |
 | Hold both Pattern buttons | Reset the layer window to layers 3, 2, 1 |
+| Browser | Cycle clip-pad color algorithm; Browser LED indicates the selected mode |
 | Grid Left / Right | Scroll columns with a short animation |
 | Four Mute/Solo buttons | Toggle composition or visible-layer bypass |
 | Four rotary encoders | Send CC 1-4 |

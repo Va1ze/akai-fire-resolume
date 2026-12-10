@@ -10,6 +10,7 @@ from typing import Any
 from pythonosc import dispatcher, osc_server
 
 from config import (
+    CONNECTED_COLUMN_ADDRESS,
     CONNECTED_CLIP_ADDRESS,
     OSC_STATUS_ADDRESSES,
     OSC_STATUS_PATTERNS,
@@ -32,6 +33,7 @@ def is_relevant_osc_address(address: str) -> bool:
 def is_grid_state_osc_address(address: str) -> bool:
     return (
         address == RESOLUME_COMPOSITION_BYPASSED_ADDRESS
+        or CONNECTED_COLUMN_ADDRESS.fullmatch(address) is not None
         or CONNECTED_CLIP_ADDRESS.fullmatch(address) is not None
         or RESOLUME_LAYER_BYPASSED_ADDRESS.fullmatch(address) is not None
     )

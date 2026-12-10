@@ -21,4 +21,18 @@ htmlcov/
 .env
 .env.*
 !.env.example
-.vscode/
+.vscode/*
+!.vscode/settings.json
+
+# Kilo / agent-manager local state (keep shared .kilo configs tracked)
+.kilo/worktrees/
+.kilo/agent-manager.json
+.kilocode/worktrees/
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Packaging byproducts
+*.egg-info/

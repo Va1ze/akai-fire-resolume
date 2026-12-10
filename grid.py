@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from config import (
+    CONNECTED_COLUMN_ADDRESS,
     CONNECTED_CLIP_ADDRESS,
     GRID_ACTIVE_FADE_PERIOD_SECONDS,
     GRID_ACTIVE_MIN_BRIGHTNESS,
@@ -73,6 +74,8 @@ class MainClipGrid:
         self._connected_clips: set[ClipPosition] = set()
         self._osc_authoritative_layers: set[int] = set()
         self._osc_authoritative_columns: set[int] = set()
+        self._osc_connected_columns: set[int] = set()
+        self._osc_column_state_authoritative: set[int] = set()
         self.composition_bypassed = False
         self.bypassed_layers: set[int] = set()
         self._osc_sender = osc_sender
@@ -238,10 +241,14 @@ class MainClipGrid:
 
             self.active_columns = set(snapshot.active_columns)
             for column in self._osc_authoritative_columns:
-                if any(
-                    active_column == column
-                    for _, active_column in self._connected_clips
-                ):
+                if column in self._osc_column_state_authoritative:
+                    column_active = column in self._osc_connected_columns
+                else:
+                    column_active = any(
+                        active_column == column
+                        for _, active_column in self._connected_clips
+                    )
+                if column_active:
                     self.active_columns.add(column)
                 else:
                     self.active_columns.discard(column)
@@ -274,6 +281,32 @@ class MainClipGrid:
             return False
 
         value = arguments[0]
+        column_match = CONNECTED_COLUMN_ADDRESS.fullmatch(address)
+        if column_match is not None:
+            connected = parse_osc_clip_connection_state(value)
+            if connected is None:
+                return False
+            column = int(column_match.group(1))
+            with self._lock:
+                if not 1 <= column <= self.columns:
+                    return False
+                if connected:
+                    self._osc_authoritative_columns.update(
+                        self.active_columns
+                    )
+                self._osc_authoritative_columns.add(column)
+                self._osc_column_state_authoritative.update(
+                    self._osc_authoritative_columns
+                )
+                previous_active_columns = set(self.active_columns)
+                if connected:
+                    self._osc_connected_columns = {column}
+                    self.active_columns = {column}
+                else:
+                    self._osc_connected_columns.discard(column)
+                    self.active_columns.discard(column)
+                return previous_active_columns != self.active_columns
+
         clip_match = CONNECTED_CLIP_ADDRESS.fullmatch(address)
         if clip_match is not None:
             connected = parse_osc_clip_connection_state(value)
@@ -300,7 +333,6 @@ class MainClipGrid:
                 }
                 affected_columns.add(column)
                 self._osc_authoritative_layers.add(layer)
-                self._osc_authoritative_columns.update(affected_columns)
                 if connected:
                     self._connected_clips = {
                         active
@@ -323,6 +355,9 @@ class MainClipGrid:
                         changed = True
 
                 for affected_column in affected_columns:
+                    if affected_column in self._osc_column_state_authoritative:
+                        self._osc_authoritative_columns.add(affected_column)
+                        continue
                     column_active = any(
                         active_column == affected_column
                         for _, active_column in self._connected_clips
@@ -332,12 +367,14 @@ class MainClipGrid:
                         and affected_column not in self.active_columns
                     ):
                         self.active_columns.add(affected_column)
+                        self._osc_authoritative_columns.add(affected_column)
                         changed = True
                     elif (
                         not column_active
                         and affected_column in self.active_columns
                     ):
                         self.active_columns.discard(affected_column)
+                        self._osc_authoritative_columns.add(affected_column)
                         changed = True
                 return changed
 
@@ -458,6 +495,12 @@ class MainClipGrid:
             self._color_cache.move_to_end(key)
             while len(self._color_cache) > 1024:
                 self._color_cache.popitem(last=False)
+
+    def clear_thumbnail_colors(self) -> None:
+        with self._lock:
+            self._color_cache.clear()
+            self._pending_thumbnails.clear()
+            self._last_rendered_rgb.clear()
 
     def fail_thumbnail_request(
         self, clip_id: int | str, thumbnail_updated: str

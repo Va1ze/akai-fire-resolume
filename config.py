@@ -7,6 +7,9 @@ from typing import Literal
 CONNECTED_CLIP_ADDRESS = re.compile(
     r"^/composition/layers/(\d+)/clips/(\d+)/connected$"
 )
+CONNECTED_COLUMN_ADDRESS = re.compile(
+    r"^/composition/columns/(\d+)/connected$"
+)
 
 
 def parse_osc_clip_connection_state(value: object) -> bool | None:
@@ -108,6 +111,15 @@ NAVIGATION_BUTTON_LED_CCS = {
     0x22: 34,
     0x23: 35,
 }
+
+
+BROWSER_BUTTON_NOTE = 0x21
+
+
+BROWSER_BUTTON_LED_CC = NAVIGATION_BUTTON_LED_CCS[BROWSER_BUTTON_NOTE]
+
+
+BROWSER_COLOR_MODE_LED_VALUES = (1, 2, 3, 4)
 
 
 TRACK_CONTROL_BUTTON_NOTES = tuple(range(0x24, 0x28))
@@ -247,6 +259,7 @@ BUTTON_LED_TEST_CONTROLLERS = (
     ("Shift", 48),
     ("Alt", 49),
     ("Pattern/Song", 50),
+    ("Browser / Color Mode", 33),
     ("Play", 51),
     ("Stop", 52),
     ("Rec", 53),
@@ -255,6 +268,7 @@ BUTTON_LED_TEST_CONTROLLERS = (
 
 OSC_STATUS_PATTERNS = (
     CONNECTED_CLIP_ADDRESS,
+    CONNECTED_COLUMN_ADDRESS,
     re.compile(r"^/composition/columns/\d+/selected$"),
     re.compile(r"^/composition/layers/\d+/selected$"),
     RESOLUME_LAYER_BYPASSED_ADDRESS,

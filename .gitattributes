@@ -1,0 +1,12 @@
+# Normalize line endings on GitHub side: store LF, check out LF everywhere.
+* text=auto eol=lf
+
+# Binary artifacts must never be text-normalized.
+*.exe binary
+*.dll binary
+*.pyd binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.pdf binary

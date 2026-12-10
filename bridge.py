@@ -10,12 +10,16 @@ from typing import Any, Protocol
 import rtmidi
 from pythonosc import udp_client
 
+import clip_colors
 from config import (
     ACTION_KEY_LED_CCS,
     ACTION_KEY_LED_LEVELS,
     ACTION_OUTPUT_FIRST_NOTE,
     ACTION_OUTPUT_NOTE_COUNT,
     ACTION_PAD_NOTES,
+    BROWSER_BUTTON_LED_CC,
+    BROWSER_BUTTON_NOTE,
+    BROWSER_COLOR_MODE_LED_VALUES,
     ALT_LED_CC,
     ALT_NOTE,
     BUTTON_LED_IDLE_VALUE,
@@ -49,9 +53,7 @@ from config import (
     TEMPO_TRANSPORT_ADDRESS,
     TransportState,
 )
-from grid import (
-    MainClipGrid,
-)
+from grid import MainClipGrid
 from midi import (
     ModifierActionRouter,
     find_port_index,
@@ -145,6 +147,7 @@ class MidiBridge:
         self._thumbnail_errors: dict[tuple[int | str, str], str] = {}
         self._thumbnail_failures: dict[tuple[int | str, str], int] = {}
         self._thumbnail_retry_after: dict[tuple[int | str, str], float] = {}
+        self._color_algorithm_generation = 0
         self._opened_ports: list[Any] = []
         self._callback_inputs: list[Any] = []
 
@@ -328,15 +331,42 @@ class MidiBridge:
                 column,
                 clip_id,
                 last_update,
+                self._color_algorithm_generation,
             )
 
+    def _cycle_color_algorithm(self) -> None:
+        name = clip_colors.cycle_algorithm()
+        self._color_algorithm_generation += 1
+        self.main_grid.clear_thumbnail_colors()
+        logging.info("Clip pad color algorithm: %s", name)
+        self._send_fire_output(
+            [
+                0xB0,
+                BROWSER_BUTTON_LED_CC,
+                BROWSER_COLOR_MODE_LED_VALUES[
+                    clip_colors.active_algorithm_index()
+                ],
+            ]
+        )
+        self._update_visible_clip_colors()
+        self._refresh_main_grid_leds()
+
     def _fetch_clip_color(
-        self, layer: int, column: int, clip_id: int | str, last_update: str
+        self,
+        layer: int,
+        column: int,
+        clip_id: int | str,
+        last_update: str,
+        algorithm_generation: int | None = None,
     ) -> None:
+        if algorithm_generation is None:
+            algorithm_generation = self._color_algorithm_generation
         key = (clip_id, last_update)
         try:
             color = self._rest_api.get_clip_dominant_color(layer, column)
         except ResolumeApiError as error:
+            if algorithm_generation != self._color_algorithm_generation:
+                return
             self.main_grid.fail_thumbnail_request(clip_id, last_update)
             with self._thumbnail_state_lock:
                 failures = self._thumbnail_failures.get(key, 0) + 1
@@ -356,9 +386,9 @@ class MidiBridge:
                 )
             self._thumbnail_errors[key] = message
         else:
-            self.main_grid.set_thumbnail_color(
-                clip_id, last_update, color
-            )
+            if algorithm_generation != self._color_algorithm_generation:
+                return
+            self.main_grid.set_thumbnail_color(clip_id, last_update, color)
             with self._thumbnail_state_lock:
                 self._thumbnail_failures.pop(key, None)
                 self._thumbnail_retry_after.pop(key, None)
@@ -639,6 +669,15 @@ class MidiBridge:
                 return
 
             if (
+                note == BROWSER_BUTTON_NOTE
+                and len(message) == 3
+                and message[0] & 0xF0 in (0x80, 0x90)
+            ):
+                if message[0] & 0xF0 == 0x90 and message[2] > 0:
+                    self._cycle_color_algorithm()
+                return
+
+            if (
                 note in TRANSPORT_SHORTCUT_NOTES
                 and len(message) == 3
                 and message[0] & 0xF0 in (0x80, 0x90)
@@ -706,6 +745,15 @@ class MidiBridge:
             self._refresh_modifier_leds()
             self._refresh_action_key_leds()
             self._send_fire_output([0xB0, PATTERN_SONG_LED_CC, 0])
+            self._send_fire_output(
+                [
+                    0xB0,
+                    BROWSER_BUTTON_LED_CC,
+                    BROWSER_COLOR_MODE_LED_VALUES[
+                        clip_colors.active_algorithm_index()
+                    ],
+                ]
+            )
             self._refresh_transport_leds()
             for note in sorted(ACTION_PAD_NOTES):
                 initial_feedback = make_action_pad_feedback([0x90, note, 0])

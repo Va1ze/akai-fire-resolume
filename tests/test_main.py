@@ -9,7 +9,14 @@ from PIL import Image
 from pythonosc.osc_server import BlockingOSCUDPServer
 import websocket
 
-from clip_colors import ClipColorExtractionError, dominant_rgb_from_image
+from clip_colors import (
+    ALGORITHMS,
+    ClipColorExtractionError,
+    active_algorithm_index,
+    active_algorithm_name,
+    cycle_algorithm,
+    dominant_rgb_from_image,
+)
 from bridge import MidiBridge
 from config import MAX_GRID_COLUMNS, MAX_GRID_LAYERS
 from grid import MainClipGrid
@@ -27,6 +34,7 @@ from osc import (
     CompositionState,
     OscMonitor,
     create_osc_server,
+    is_grid_state_osc_address,
     is_relevant_osc_address,
 )
 from resolume_api import (
@@ -222,6 +230,16 @@ class ResolumeApiTests(unittest.TestCase):
             dominant_rgb_from_image(buffer.getvalue()),
             (12, 180, 90),
         )
+
+    def test_color_algorithms_cycle_and_return_to_default(self) -> None:
+        self.assertEqual(active_algorithm_name(), "Vibrant")
+        self.assertEqual(active_algorithm_index(), 1)
+        names = [cycle_algorithm() for _ in range(len(ALGORITHMS))]
+        self.assertEqual(
+            names,
+            ["Bright region", "Lift dominant", "Oklab cluster", "Vibrant"],
+        )
+        self.assertEqual(active_algorithm_index(), 1)
 
     def test_rejects_invalid_thumbnail_image_data(self) -> None:
         with self.assertRaisesRegex(ClipColorExtractionError, "Could not process"):
@@ -505,6 +523,48 @@ class MainClipGridTests(unittest.TestCase):
             grid.update_osc_state("/composition/bypassed", (1,))
         )
         self.assertEqual(grid.layer_control_state(0), (None, True, False))
+
+    def test_column_connected_osc_state_clears_previous_column(self) -> None:
+        grid = MainClipGrid(4, 3, Mock())
+        grid.update_snapshot(
+            CompositionSnapshot(
+                columns=4,
+                layers=3,
+                active_columns=frozenset({1}),
+                clips={},
+            )
+        )
+
+        self.assertTrue(
+            grid.update_osc_state("/composition/columns/2/connected", (3,))
+        )
+        self.assertEqual(grid.active_columns, {2})
+        self.assertFalse(
+            grid.update_osc_state("/composition/columns/1/connected", (1,))
+        )
+        self.assertEqual(grid.active_columns, {2})
+
+        # A stale snapshot must not re-light the old column either.
+        grid.update_snapshot(
+            CompositionSnapshot(
+                columns=4,
+                layers=3,
+                active_columns=frozenset({1}),
+                clips={},
+            )
+        )
+        self.assertEqual(grid.active_columns, {2})
+
+    def test_column_connected_osc_address_is_forwarded_to_grid(self) -> None:
+        callback = Mock()
+        monitor = OscMonitor(grid_state_callback=callback)
+        address = "/composition/columns/2/connected"
+
+        self.assertTrue(is_grid_state_osc_address(address))
+        self.assertTrue(is_relevant_osc_address(address))
+        monitor.handle_message(("127.0.0.1", 5000), address, 3)
+
+        callback.assert_called_once_with(address, (3,))
 
     def test_stale_snapshot_does_not_restore_osc_cleared_clip_activity(self) -> None:
         grid = MainClipGrid(4, 3, Mock())
@@ -855,14 +915,12 @@ class MidiForwardingTests(unittest.TestCase):
             make_navigation_button_feedback([0x90, 0x1F, 127]),
             [0xB0, 31, 1],
         )
-        self.assertEqual(
-            make_navigation_button_feedback([0x80, 0x21, 0]),
-            [0xB0, 33, 2],
-        )
+        self.assertIsNone(make_navigation_button_feedback([0x80, 0x21, 0]))
         self.assertEqual(
             make_navigation_button_feedback([0x90, 0x23, 0]),
             [0xB0, 35, 2],
         )
+        self.assertIsNone(make_navigation_button_feedback([0x90, 0x21, 127]))
 
     def test_local_navigation_is_consumed_and_transport_notes_use_osc(
         self,
@@ -940,6 +998,33 @@ class MidiForwardingTests(unittest.TestCase):
                 ("/composition/tempocontroller/play", 2),
             ],
         )
+
+    def test_browser_cycles_color_algorithm_without_midi_forwarding(self) -> None:
+        class FakeInput:
+            callback: Callable[[tuple[list[int], float], object], None] | None = None
+
+            def set_callback(self, callback) -> None:
+                self.callback = callback
+
+            def emit(self, message: list[int]) -> None:
+                if self.callback is None:
+                    raise AssertionError("MIDI callback was not set")
+                self.callback((message, 0.01), None)
+
+        bridge = object.__new__(MidiBridge)
+        bridge.fire_input = FakeInput()
+        bridge.virtual_output = Mock()
+        bridge.action_router = ModifierActionRouter()
+        bridge._state_lock = threading.RLock()
+        bridge._callback_inputs = []
+        bridge._cycle_color_algorithm = Mock()
+        bridge._set_local_navigation_callback()
+
+        bridge.fire_input.emit([0x90, 0x21, 127])
+        bridge.fire_input.emit([0x80, 0x21, 0])
+
+        bridge._cycle_color_algorithm.assert_called_once_with()
+        bridge.virtual_output.send_message.assert_not_called()
 
     def test_non_navigation_messages_are_not_consumed(self) -> None:
         self.assertIsNone(
