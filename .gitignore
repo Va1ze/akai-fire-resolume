@@ -28,6 +28,7 @@ htmlcov/
 .kilo/worktrees/
 .kilo/agent-manager.json
 .kilocode/worktrees/
+.kilocodeignore
 
 # OS junk
 Thumbs.db
